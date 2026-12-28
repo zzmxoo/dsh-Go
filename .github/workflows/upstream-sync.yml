@@ -121,13 +121,16 @@ jobs:
           head="$(gh api "repos/${REPO}/commits/main" --jq .sha)"
           echo "main HEAD: ${head} (event: ${EVENT_NAME}, force_build: ${FORCE_BUILD:-false})"
 
-          # Latest main wins: cancel older IPA builds that are still queued or
-          # running, so the new build is not stuck behind them.
-          older="$(gh api "repos/${REPO}/actions/workflows/ios-ipa-release.yml/runs?per_page=50" \
-            --jq "[.workflow_runs[] | select(.status != \"completed\" and .head_sha != \"${head}\")] | .[].id")"
-          for old in $older; do
-            echo "Cancelling superseded iOS IPA release run ${old}"
-            gh run cancel "${old}" --repo "${REPO}" || true
+          # Latest main wins: cancel older IPA builds and their watchers that
+          # are still queued or running, so the new build is not stuck behind
+          # them and old watchers cannot revive them.
+          for wf in ios-ipa-release.yml ios-ipa-watch.yml; do
+            older="$(gh api "repos/${REPO}/actions/workflows/${wf}/runs?per_page=50" \
+              --jq "[.workflow_runs[] | select(.status != \"completed\" and .head_sha != \"${head}\")] | .[].id")"
+            for old in $older; do
+              echo "Cancelling superseded ${wf} run ${old}"
+              gh run cancel "${old}" --repo "${REPO}" || true
+            done
           done
 
           runs="$(gh api "repos/${REPO}/actions/workflows/ios-ipa-release.yml/runs?head_sha=${head}&per_page=50")"
