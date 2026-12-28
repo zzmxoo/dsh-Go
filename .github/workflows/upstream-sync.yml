@@ -9,7 +9,10 @@
 #   no IPA build yet, dispatches ios-ipa-release.yml; if one is queued/running
 #   or already succeeded, it does nothing. A manual workflow_dispatch retries a
 #   previous failed build for the same HEAD.
-# - ios-ipa-retry.yml handles retries when GitHub cannot allocate a macOS runner.
+# - After starting a build, this workflow dispatches ios-ipa-watch.yml with the
+#   run id. The watcher polls that run and reruns it when GitHub could not assign
+#   a macOS runner (GITHUB_TOKEN-dispatched runs do not fire workflow_run).
+#   ios-ipa-retry.yml covers manually started builds, which do fire workflow_run.
 #
 # One-time setup:
 #   Settings -> Secrets and variables -> Actions -> New repository secret
@@ -142,7 +145,27 @@ jobs:
             echo "Previous IPA builds for main HEAD did not succeed; ios-ipa-retry.yml handles runner-capacity cancellations."
           fi
 
-          if [ "$dispatch" = "true" ]; then
-            gh workflow run ios-ipa-release.yml --repo "$REPO" --ref main
-            echo "Dispatched ios-ipa-release.yml for ${head}"
+          if [ "$dispatch" != "true" ]; then
+            exit 0
           fi
+
+          gh workflow run ios-ipa-release.yml --repo "$REPO" --ref main
+          echo "Dispatched ios-ipa-release.yml for ${head}"
+
+          run_id=""
+          for _ in $(seq 1 30); do
+            run_id="$(gh api "repos/${REPO}/actions/workflows/ios-ipa-release.yml/runs?head_sha=${head}&per_page=20" \
+              --jq '[.workflow_runs[] | select(.status != "completed")] | sort_by(.created_at) | reverse | .[0].id // empty')"
+            if [ -n "$run_id" ]; then
+              break
+            fi
+            sleep 2
+          done
+          if [ -z "$run_id" ]; then
+            echo "::error::Dispatched ios-ipa-release.yml but could not find the queued run for ${head}."
+            exit 1
+          fi
+
+          echo "Starting watcher for iOS IPA release run ${run_id}"
+          gh workflow run ios-ipa-watch.yml --repo "$REPO" --ref main -f "run_id=${run_id}"
+          echo "Dispatched ios-ipa-watch.yml for run ${run_id}"

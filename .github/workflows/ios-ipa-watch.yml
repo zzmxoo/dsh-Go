@@ -1,0 +1,70 @@
+# Watch one iOS IPA release run and rerun it when GitHub could not assign its
+# macOS job a runner. Dispatched by upstream-sync after it starts a build:
+# runs dispatched with GITHUB_TOKEN do not produce workflow_run events, so a
+# workflow_run listener cannot see them.
+name: Watch and retry iOS IPA build
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "ID of the iOS IPA release run to watch"
+        required: true
+        type: string
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: ios-ipa-watch-${{ inputs.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  watch:
+    name: Watch and retry the IPA build
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Wait for the build and rerun runner-capacity cancellations
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ inputs.run_id }}
+          MAX_ATTEMPTS: "6"
+        run: |
+          set -euo pipefail
+          while true; do
+            info="$(gh api "repos/${REPO}/actions/runs/${RUN_ID}" 2>/dev/null || true)"
+            if [ -z "$info" ]; then
+              echo "Temporary API error while reading run ${RUN_ID}; retrying."
+              sleep 30
+              continue
+            fi
+            status="$(jq -r '.status' <<< "$info")"
+            conclusion="$(jq -r '.conclusion // ""' <<< "$info")"
+            attempt="$(jq -r '.run_attempt' <<< "$info")"
+            echo "run ${RUN_ID} attempt ${attempt}: status=${status} conclusion=${conclusion:-none}"
+            if [ "$status" = "completed" ]; then
+              if [ "$conclusion" = "success" ]; then
+                echo "iOS IPA build succeeded."
+                exit 0
+              fi
+              if [ "$attempt" -ge "$MAX_ATTEMPTS" ]; then
+                echo "::error::Giving up after ${attempt} attempts; the last build did not succeed."
+                exit 1
+              fi
+              jobs="$(gh api "repos/${REPO}/actions/runs/${RUN_ID}/jobs?per_page=100" 2>/dev/null || true)"
+              if [ -n "$jobs" ] && jq -e '[.jobs[] | select(.conclusion == "cancelled" and ((.steps // []) | length) == 0)] | length > 0' <<< "$jobs" >/dev/null; then
+                echo "A macOS job was cancelled before it got a runner; rerunning the workflow."
+                if ! gh run rerun "${RUN_ID}" --repo "${REPO}"; then
+                  echo "Rerun request failed; it will be tried again on the next poll."
+                fi
+                sleep 30
+                continue
+              fi
+              echo "::error::The build failed for a reason other than missing macOS runners; not retrying automatically."
+              exit 1
+            fi
+            sleep 45
+          done
