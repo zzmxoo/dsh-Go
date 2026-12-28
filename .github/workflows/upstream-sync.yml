@@ -1,10 +1,15 @@
-# DSH Go fork — sync main with upstream, then rebuild the unsigned iOS IPA.
+# DSH Go fork — sync main with upstream, then make sure main has an unsigned
+# iOS IPA build.
 #
-# - Runs on a schedule and on manual workflow_dispatch.
+# - Runs on pushes to main (manual "Sync fork", direct pushes), on a schedule,
+#   and on manual workflow_dispatch.
 # - Merges upstream (ccch1mneyyy/dsh-go) main into this fork's main via the
 #   official merge-upstream REST endpoint (fast-forward or merge commit).
-# - When main actually moved, dispatches ios-ipa-release.yml, which builds the
-#   unsigned IPA on a macOS runner and publishes it to GitHub Releases.
+# - Then checks the ios-ipa-release runs for the current main HEAD: if there is
+#   no IPA build yet, dispatches ios-ipa-release.yml; if one is queued/running
+#   or already succeeded, it does nothing. A manual workflow_dispatch retries a
+#   previous failed build for the same HEAD.
+# - ios-ipa-retry.yml handles retries when GitHub cannot allocate a macOS runner.
 #
 # One-time setup:
 #   Settings -> Secrets and variables -> Actions -> New repository secret
@@ -18,13 +23,16 @@
 name: Sync upstream and build iOS IPA
 
 on:
+  push:
+    branches: [main]
   schedule:
-    # Every 6 hours at minute 23 (UTC). Adjust to taste.
+    # Every 6 hours at minute 23 (UTC). GitHub may disable scheduled workflows
+    # in public forks; the push trigger above keeps builds working regardless.
     - cron: "23 */6 * * *"
   workflow_dispatch:
     inputs:
       force_build:
-        description: "Build the iOS IPA even when upstream has no new commits"
+        description: "Build the iOS IPA even if main HEAD already has a successful build"
         required: false
         type: boolean
         default: false
@@ -39,12 +47,11 @@ concurrency:
 
 jobs:
   sync:
-    name: Sync upstream main, then build the iOS IPA
+    name: Sync upstream main and ensure an iOS IPA build
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - name: Sync fork main with upstream
-        id: sync
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_TOKEN: ${{ github.token }}
@@ -94,33 +101,48 @@ jobs:
           echo "message=$message"
 
           after="$(gh api "repos/${REPO}/commits/main" --jq .sha)"
-          echo "before=$before"
-          echo "after=$after"
-
-          if [ "$after" != "$before" ]; then
-            changed=true
-            echo "Upstream changes merged into main."
-          else
-            if grep -qiE 'conflict|cannot|unable|refus' <<< "$message"; then
-              echo "::error::Upstream merge did not complete: $message"
-              exit 1
-            fi
-            changed=false
-            echo "Fork main is already up to date with upstream."
+          echo "fork main before=$before after=$after"
+          if [ "$before" = "$after" ] && grep -qiE 'conflict|cannot|unable|refus' <<< "$message"; then
+            echo "::error::Upstream merge did not complete: $message"
+            exit 1
           fi
 
-          {
-            echo "changed=$changed"
-            echo "before=$before"
-            echo "after=$after"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Trigger iOS IPA build
-        if: steps.sync.outputs.changed == 'true' || inputs.force_build
+      - name: Ensure main HEAD gets an iOS IPA build
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
+          FORCE_BUILD: ${{ inputs.force_build }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          gh workflow run ios-ipa-release.yml --repo "$REPO" --ref main
-          echo "Dispatched ios-ipa-release.yml for ${{ steps.sync.outputs.after }}"
+          head="$(gh api "repos/${REPO}/commits/main" --jq .sha)"
+          echo "main HEAD: ${head} (event: ${EVENT_NAME}, force_build: ${FORCE_BUILD:-false})"
+
+          runs="$(gh api "repos/${REPO}/actions/workflows/ios-ipa-release.yml/runs?head_sha=${head}&per_page=50")"
+          total="$(jq '.workflow_runs | length' <<< "$runs")"
+          active="$(jq '[.workflow_runs[] | select(.status != "completed")] | length' <<< "$runs")"
+          success="$(jq '[.workflow_runs[] | select(.status == "completed" and .conclusion == "success")] | length' <<< "$runs")"
+          echo "ios-ipa-release runs for ${head}: total=${total} active=${active} success=${success}"
+
+          dispatch=false
+          if [ "$active" -gt 0 ]; then
+            echo "A build for main HEAD is already queued or running; not dispatching another one."
+          elif [ "${FORCE_BUILD:-false}" = "true" ]; then
+            echo "force_build requested."
+            dispatch=true
+          elif [ "$success" -gt 0 ]; then
+            echo "A successful IPA build already exists for main HEAD."
+          elif [ "$total" -eq 0 ]; then
+            echo "No IPA build exists for main HEAD yet."
+            dispatch=true
+          elif [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            echo "Manual run requested; retrying the IPA build for main HEAD."
+            dispatch=true
+          else
+            echo "Previous IPA builds for main HEAD did not succeed; ios-ipa-retry.yml handles runner-capacity cancellations."
+          fi
+
+          if [ "$dispatch" = "true" ]; then
+            gh workflow run ios-ipa-release.yml --repo "$REPO" --ref main
+            echo "Dispatched ios-ipa-release.yml for ${head}"
+          fi
