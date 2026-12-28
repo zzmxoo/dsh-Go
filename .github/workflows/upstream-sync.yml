@@ -1,0 +1,126 @@
+# DSH Go fork — sync main with upstream, then rebuild the unsigned iOS IPA.
+#
+# - Runs on a schedule and on manual workflow_dispatch.
+# - Merges upstream (ccch1mneyyy/dsh-go) main into this fork's main via the
+#   official merge-upstream REST endpoint (fast-forward or merge commit).
+# - When main actually moved, dispatches ios-ipa-release.yml, which builds the
+#   unsigned IPA on a macOS runner and publishes it to GitHub Releases.
+#
+# One-time setup:
+#   Settings -> Secrets and variables -> Actions -> New repository secret
+#   Name: UPSTREAM_SYNC_TOKEN
+#   Value: a token allowed to push workflow files to this repository.
+#     * Fine-grained PAT on zzmxoo/dsh-Go: Contents read/write + Workflows read/write
+#     * or classic PAT: repo + workflow scopes
+#   The merge first tries the built-in GITHUB_TOKEN (so the merge itself does not
+#   trigger upstream's push-triggered CI). If upstream changed .github/workflows/*
+#   that attempt is refused and the workflow retries with UPSTREAM_SYNC_TOKEN.
+name: Sync upstream and build iOS IPA
+
+on:
+  schedule:
+    # Every 6 hours at minute 23 (UTC). Adjust to taste.
+    - cron: "23 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      force_build:
+        description: "Build the iOS IPA even when upstream has no new commits"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync upstream main, then build the iOS IPA
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Sync fork main with upstream
+        id: sync
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+          SYNC_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          before="$(gh api "repos/${REPO}/commits/main" --jq .sha)"
+
+          sync_upstream() {
+            GH_TOKEN="$1" gh api --method POST \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "repos/${REPO}/merge-upstream" -f branch=main
+          }
+
+          if response="$(sync_upstream "${GITHUB_TOKEN}" 2>api-error.txt)"; then
+            echo "Merged with GITHUB_TOKEN."
+          else
+            first_error="$(cat api-error.txt)"
+            echo "GITHUB_TOKEN merge failed:"
+            echo "$first_error"
+            if [ -z "${SYNC_TOKEN:-}" ]; then
+              echo "::error::merge-upstream failed. If the error mentions workflow files, add an UPSTREAM_SYNC_TOKEN secret (Contents + Workflows write) and rerun."
+              exit 1
+            fi
+            echo "Retrying with UPSTREAM_SYNC_TOKEN..."
+            if ! response="$(sync_upstream "${SYNC_TOKEN}" 2>api-error.txt)"; then
+              cat api-error.txt
+              echo "::error::merge-upstream failed even with UPSTREAM_SYNC_TOKEN."
+              exit 1
+            fi
+            echo "Merged with UPSTREAM_SYNC_TOKEN."
+          fi
+
+          echo "API response:"
+          echo "$response"
+
+          merge_type="none"
+          message=""
+          if [ -n "$response" ]; then
+            merge_type="$(jq -r '.merge_type // "none"' <<< "$response")"
+            message="$(jq -r '.message // ""' <<< "$response")"
+          fi
+          echo "merge_type=$merge_type"
+          echo "message=$message"
+
+          after="$(gh api "repos/${REPO}/commits/main" --jq .sha)"
+          echo "before=$before"
+          echo "after=$after"
+
+          if [ "$after" != "$before" ]; then
+            changed=true
+            echo "Upstream changes merged into main."
+          else
+            if grep -qiE 'conflict|cannot|unable|refus' <<< "$message"; then
+              echo "::error::Upstream merge did not complete: $message"
+              exit 1
+            fi
+            changed=false
+            echo "Fork main is already up to date with upstream."
+          fi
+
+          {
+            echo "changed=$changed"
+            echo "before=$before"
+            echo "after=$after"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Trigger iOS IPA build
+        if: steps.sync.outputs.changed == 'true' || inputs.force_build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh workflow run ios-ipa-release.yml --repo "$REPO" --ref main
+          echo "Dispatched ios-ipa-release.yml for ${{ steps.sync.outputs.after }}"
