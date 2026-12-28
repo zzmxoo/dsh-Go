@@ -1,0 +1,104 @@
+# Recovery tool: publish an unsigned IPA artifact from a finished workflow run.
+# Useful when the macOS build succeeded but the original release step failed
+# (for example because the run was dispatched by github-actions[bot]).
+name: Publish IPA from a finished run
+
+on:
+  push:
+    paths:
+      - .github/workflows/publish-ipa-from-run.yml
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "Finished workflow run id containing the ios-unsigned-ipa artifact"
+        required: false
+        default: "52309420708"
+      run_number:
+        description: "Build number used for the release tag and asset name"
+        required: false
+        default: "4"
+      commit_sha:
+        description: "Commit the IPA was built from"
+        required: false
+        default: "17937f917de9cb119c0b9cf2f9f7e328e379e23e"
+      target_sha:
+        description: "Commit for the release tag (defaults to the build commit)"
+        required: false
+        default: ""
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  publish:
+    name: Publish a finished run's IPA
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Download the IPA artifact from the finished run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ inputs.run_id || '52309420708' }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          gh run download "${RUN_ID}" --repo "${REPO}" --name ios-unsigned-ipa --dir dist
+          find dist -maxdepth 3 -type f -print
+
+      - name: Create or update the Release
+        env:
+          GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
+          SYNC_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
+          REPO: ${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}
+          RUN_ID: ${{ inputs.run_id || '52309420708' }}
+          RUN_NUMBER: ${{ inputs.run_number || '4' }}
+          COMMIT_SHA: ${{ inputs.commit_sha || '17937f917de9cb119c0b9cf2f9f7e328e379e23e' }}
+          TARGET_SHA: ${{ inputs.target_sha }}
+        run: |
+          set -euo pipefail
+          ipa="$(find dist -maxdepth 2 -type f -name '*.ipa' -print -quit)"
+          if [ -z "$ipa" ]; then
+            echo '::error::The ios-unsigned-ipa artifact did not contain an .ipa file.'
+            exit 1
+          fi
+          tag="ios-build-${RUN_NUMBER}"
+          short="${COMMIT_SHA:0:8}"
+          asset="dsh-go-ios-unsigned-${short}-run${RUN_NUMBER}.ipa"
+          cp "$ipa" "dist/${asset}"
+          (cd dist && sha256sum "${asset}" > "${asset}.sha256")
+          checksum="$(sha256sum "dist/${asset}" | cut -d' ' -f1)"
+          size="$(du -h "dist/${asset}" | cut -f1)"
+          notes="${RUNNER_TEMP:-/tmp}/release-notes.md"
+          {
+            echo 'DSH Go iOS 未签名安装包（unsigned IPA）。'
+            echo
+            echo "- 构建记录：${SERVER_URL}/${REPO}/actions/runs/${RUN_ID}"
+            echo "- 源码提交：${SERVER_URL}/${REPO}/commit/${COMMIT_SHA}"
+            echo "- 安装包：${asset}（${size}）"
+            echo "- SHA-256：${checksum}"
+            echo
+            echo '该 IPA 由上游合并后的应用源码编译；原发布步骤未能执行，现由恢复流程重新发布。'
+            echo
+            echo '### 安装'
+            echo
+            echo '这是未签名 IPA，需要自签（例如 Sideloadly、AltStore 或 Xcode）后安装。最低支持 iOS 15。'
+            echo
+            echo '### Install'
+            echo
+            echo 'This is an unsigned IPA. Self-sign it (for example with Sideloadly, AltStore, or Xcode) before installing. Requires iOS 15 or later.'
+          } > "$notes"
+          if gh release view "$tag" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$tag" "dist/${asset}" "dist/${asset}.sha256" --repo "$REPO" --clobber
+            gh release edit "$tag" --repo "$REPO" --title "DSH Go iOS unsigned IPA (build ${RUN_NUMBER})" --notes-file "$notes"
+          else
+            args=(--repo "$REPO" --title "DSH Go iOS unsigned IPA (build ${RUN_NUMBER})" --notes-file "$notes")
+            target="${TARGET_SHA:-$COMMIT_SHA}"
+            if [ -n "${SYNC_TOKEN:-}" ] && [ -n "$target" ]; then
+              args+=(--target "$target")
+            fi
+            gh release create "$tag" "dist/${asset}" "dist/${asset}.sha256" "${args[@]}"
+          fi
+          echo "Published: ${SERVER_URL}/${REPO}/releases/tag/${tag}"
