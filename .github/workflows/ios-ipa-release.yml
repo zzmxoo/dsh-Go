@@ -58,7 +58,10 @@ jobs:
       - name: Create or update the GitHub Release
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
+          # Runs dispatched by github-actions[bot] cannot create releases with
+          # the built-in GITHUB_TOKEN. Use the upstream sync PAT when present.
+          GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
+          SYNC_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
           REPOSITORY: ${{ github.repository }}
           SERVER_URL: ${{ github.server_url }}
           RUN_NUMBER: ${{ github.run_number }}
@@ -108,7 +111,13 @@ jobs:
             gh release upload "$tag" "dist/${asset}" "dist/${asset}.sha256" --repo "$REPOSITORY" --clobber
             gh release edit "$tag" --repo "$REPOSITORY" --title "DSH Go iOS unsigned IPA (build ${RUN_NUMBER})" --notes-file "$notes"
           else
-            args=(--repo "$REPOSITORY" --target "$COMMIT_SHA" --title "DSH Go iOS unsigned IPA (build ${RUN_NUMBER})" --notes-file "$notes")
+            args=(--repo "$REPOSITORY" --title "DSH Go iOS unsigned IPA (build ${RUN_NUMBER})" --notes-file "$notes")
+            # Creating the tag at an older commit than the default branch tip
+            # needs the workflow scope; only the PAT has it. Without the PAT,
+            # let GitHub create the tag at the current default branch tip.
+            if [ -n "${SYNC_TOKEN:-}" ]; then
+              args+=(--target "$COMMIT_SHA")
+            fi
             if [ "${PRERELEASE}" = "true" ]; then args+=(--prerelease); fi
             gh release create "$tag" "dist/${asset}" "dist/${asset}.sha256" "${args[@]}"
           fi
