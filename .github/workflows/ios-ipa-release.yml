@@ -82,7 +82,10 @@ jobs:
           tag="${INPUT_TAG}"
           if [ -z "$tag" ]; then tag="ios-build-${RUN_NUMBER}"; fi
           short="${COMMIT_SHA:0:8}"
-          asset="dsh-go-ios-unsigned-${short}-run${RUN_NUMBER}.ipa"
+          # Asset names use the compile date in Asia/Shanghai (UTC+8), e.g.
+          # dsh-go-ios-unsigned-b878bfcf-20261229.ipa.
+          build_date="$(date -u -d '+8 hours' +%Y%m%d)"
+          asset="dsh-go-ios-unsigned-${short}-${build_date}.ipa"
           cp "$ipa" "dist/${asset}"
           (cd dist && sha256sum "${asset}" > "${asset}.sha256")
           checksum="$(sha256sum "dist/${asset}" | cut -d' ' -f1)"

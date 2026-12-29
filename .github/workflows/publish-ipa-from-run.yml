@@ -4,9 +4,6 @@
 name: Publish IPA from a finished run
 
 on:
-  push:
-    paths:
-      - .github/workflows/publish-ipa-from-run.yml
   workflow_dispatch:
     inputs:
       run_id:
@@ -14,13 +11,17 @@ on:
         required: false
         default: "52309420708"
       run_number:
-        description: "Build number used for the release tag and asset name"
+        description: "Build number used for the release tag and title"
         required: false
         default: "4"
       commit_sha:
         description: "Commit the IPA was built from"
         required: false
         default: "17937f917de9cb119c0b9cf2f9f7e328e379e23e"
+      build_date:
+        description: "Compile date YYYYMMDD (Asia/Shanghai); empty = date of the build run"
+        required: false
+        default: ""
       target_sha:
         description: "Commit for the release tag (defaults to the build commit)"
         required: false
@@ -56,6 +57,7 @@ jobs:
           RUN_ID: ${{ inputs.run_id || '52309420708' }}
           RUN_NUMBER: ${{ inputs.run_number || '4' }}
           COMMIT_SHA: ${{ inputs.commit_sha || '17937f917de9cb119c0b9cf2f9f7e328e379e23e' }}
+          BUILD_DATE: ${{ inputs.build_date }}
           TARGET_SHA: ${{ inputs.target_sha }}
         run: |
           set -euo pipefail
@@ -66,7 +68,18 @@ jobs:
           fi
           tag="ios-build-${RUN_NUMBER}"
           short="${COMMIT_SHA:0:8}"
-          asset="dsh-go-ios-unsigned-${short}-run${RUN_NUMBER}.ipa"
+          build_date="${BUILD_DATE:-}"
+          if [ -z "$build_date" ]; then
+            run_created="$(gh api "repos/${REPO}/actions/runs/${RUN_ID}" --jq .created_at 2>/dev/null || true)"
+            if [ -n "$run_created" ]; then
+              run_epoch="$(date -u -d "$run_created" +%s)"
+              build_date="$(date -u -d "@$((run_epoch + 28800))" +%Y%m%d)"
+            fi
+          fi
+          if [ -z "$build_date" ]; then
+            build_date="$(date -u -d '+8 hours' +%Y%m%d)"
+          fi
+          asset="dsh-go-ios-unsigned-${short}-${build_date}.ipa"
           cp "$ipa" "dist/${asset}"
           (cd dist && sha256sum "${asset}" > "${asset}.sha256")
           checksum="$(sha256sum "dist/${asset}" | cut -d' ' -f1)"
